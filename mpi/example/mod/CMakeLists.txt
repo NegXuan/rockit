@@ -198,7 +198,7 @@ install(TARGETS rk_mpi_vi_test RUNTIME DESTINATION "bin")
 # camera_pipeline
 #--------------------------
 add_executable(camera_pipeline ${CAMERA_PIPELINE_SRC} ${RK_MPI_TEST_COMMON_SRC})
-target_link_libraries(camera_pipeline ${ROCKIT_DEP_COMMON_LIBS})
+target_link_libraries(camera_pipeline ${ROCKIT_DEP_COMMON_LIBS} rkalg_idc)
 install(TARGETS camera_pipeline RUNTIME DESTINATION "bin")
 
 #--------------------------

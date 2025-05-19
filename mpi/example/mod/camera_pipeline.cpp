@@ -50,6 +50,9 @@
 #include "rk_mpi_mmz.h"
 #include "rk_mpi_ivs.h"
 
+#include "rkalg_idc_lut_api.h"
+#include "rkalg_idc_dma_buffer.h"
+
 #define TEST_VENC_MAX 2
 #define TEST_WITH_FD 0
 #define TEST_WITH_FD_SWITCH 0
@@ -208,9 +211,14 @@ typedef struct _rkMpiVICtx {
     RGN_CFG_S stViRgn;
 	FILE * fpViChn;
     // for venc
+    VIDEO_FRAME_INFO_S stVencFrame;
     TEST_VENC_CFG stVencCfg[TEST_VENC_MAX];
     VENC_STREAM_S stFrame[TEST_VENC_MAX];
     VPSS_CFG_S stVpssCfg;
+    RK_S32 u32SrcVirWidth;
+    RK_S32 u32SrcVirHeight;
+    MB_POOL vencPool;
+	RK_U32 u32SrcSize;
     // for vo
     VO_LAYER s32VoLayer;
     VO_DEV s32VoDev;
@@ -219,6 +227,15 @@ typedef struct _rkMpiVICtx {
     RK_U32 u32Ivs;
     RK_BOOL bIvsDebug;
     RK_CHAR *bSaveVlogPath;
+
+	//for  idc
+    RKALG_LUT_CTX_S stLutCtx;
+    RKALG_IDC_IMAGE_S srcImage;
+    RKALG_IDC_IMAGE_S dstImage;
+    RKALG_IDC_MESH_S mesh;
+    DmaBufferInfo dmaBufMesh;
+    DmaBufferInfo dmaBufSrc;
+    DmaBufferInfo dmaBufDst;
 } TEST_VI_CTX_S;
 
 static struct combo_th g_combo_th[VENC_MAX_CHN_NUM] = {0};
@@ -653,23 +670,218 @@ static void *SecondGetFrame(void *arg) {
     return RK_NULL;
 }
 
+static int alignUp(int x, int y) {
+    return ((x + y - 1) / y) * y;
+}
+
+static int readBinaryFile(const char* filename, void* pData, size_t targetSize) {
+    FILE* fp = fopen(filename, "rb");
+    if (fp == NULL) {
+        printf("Failed to open file '%s'\n", filename);
+        return -1;
+    }
+    if (targetSize == 0) {
+        fseek(fp, 0, SEEK_END);     /* move fp to end of file */
+        targetSize = ftell(fp);
+        fseek(fp, 0, SEEK_SET);     /* move fp back to beginning of file */
+    }
+    size_t readSize = fread(pData, sizeof(unsigned char), targetSize, fp);
+    if (readSize != targetSize) {
+        printf("read size (%zu) != target size (%zu). The file '%s' might be incomplete!\n", readSize, targetSize, filename);
+    }
+    fclose(fp);
+    return 0;
+}
+
+static void rkalg_idc_init(TEST_VI_CTX_S *ctx)
+{
+	int ret;
+    char version[128];
+    RKALG_IDC_LUT_GetVersion(version);
+    printf("%s\n", version);
+
+	/* Step 1-1. Config initial params */
+    RKALG_LUT_INIT_PARAMS_S stInitParams;
+    stInitParams.u32SrcWidth  = ctx->width;
+    stInitParams.u32SrcHeight = ctx->height;
+    stInitParams.u32SrcStride = alignUp(stInitParams.u32SrcWidth, 64);
+    stInitParams.u32SrcHgtStride = alignUp(stInitParams.u32SrcHeight, 2);
+    stInitParams.u32DstWidth  = ctx->width;
+    stInitParams.u32DstHeight = ctx->height;
+    stInitParams.u32DstStride = alignUp(stInitParams.u32DstWidth, 16);
+    stInitParams.u32DstHgtStride = alignUp(stInitParams.u32DstHeight, 8);
+    stInitParams.eMode        = RKALG_IDC_LUT_DEFAULT_MODE;
+
+    /* Step 1-2. Create LUT context */
+    RKALG_IDC_LUT_Init(&ctx->stLutCtx, &stInitParams);
+
+	/* Step 2-1. malloc DMA Buffer for srcImg*/
+    memset(&ctx->srcImage, 0, sizeof(RKALG_IDC_IMAGE_S));
+    ctx->srcImage.eImgFmt         = RKALG_IDC_IMG_FMT_NV12; // only NV12 supported now
+    ctx->srcImage.u32Width        = stInitParams.u32SrcWidth;
+    ctx->srcImage.u32Height       = stInitParams.u32SrcHeight;
+    ctx->srcImage.u32Stride[0]    = stInitParams.u32SrcStride;
+    ctx->srcImage.u32HgtStride[0] = stInitParams.u32SrcHgtStride;
+
+    memset(&ctx->dmaBufSrc, 0, sizeof(DmaBufferInfo));
+    int bpp_nv12 = 12 * sizeof(unsigned char);
+    alloc_drm_buf(&ctx->dmaBufSrc, ctx->srcImage.u32Stride[0], ctx->srcImage.u32HgtStride[0], bpp_nv12);
+    ctx->srcImage.fd[0]      = ctx->dmaBufSrc.fd;
+    ctx->srcImage.virAddr[0] = ctx->dmaBufSrc.ptr;
+
+    /* Step 2-2. malloc DMA Buffer for dstImg and config */
+    memset(&ctx->dstImage, 0, sizeof(RKALG_IDC_IMAGE_S));
+    ctx->dstImage.eImgFmt         = RKALG_IDC_IMG_FMT_NV12; // Only support NV12 now
+    ctx->dstImage.u32Width        = stInitParams.u32DstWidth;
+    ctx->dstImage.u32Height       = stInitParams.u32DstHeight;
+    ctx->dstImage.u32Stride[0]    = stInitParams.u32DstStride;
+    ctx->dstImage.u32HgtStride[0] = stInitParams.u32DstHgtStride;
+
+    memset(&ctx->dmaBufDst, 0, sizeof(DmaBufferInfo));
+    alloc_drm_buf(&ctx->dmaBufDst, ctx->dstImage.u32Stride[0], ctx->dstImage.u32HgtStride[0], bpp_nv12);
+    ctx->dstImage.fd[0]      = ctx->dmaBufDst.fd;
+    ctx->dstImage.virAddr[0] = ctx->dmaBufDst.ptr;
+
+    /* Step 2-3. malloc DMA Buffer for Xy mesh and read data */
+    memset(&ctx->mesh, 0, sizeof(RKALG_IDC_MESH_S));
+    ctx->mesh.u32StepX     = 32;
+    ctx->mesh.u32StepY     = 16;
+    ctx->mesh.u32Width     = (ctx->dstImage.u32Stride[0] - 1) / ctx->mesh.u32StepX + 2;
+    ctx->mesh.u32Height    = (ctx->dstImage.u32Height - 1) / ctx->mesh.u32StepY + 2;
+    ctx->mesh.u32Stride    = ctx->mesh.u32Width;
+    ctx->mesh.u32HgtStride = ctx->mesh.u32Height;
+    ctx->mesh.eMeshType    = RKALG_IDC_MESH_TYPE_MERGED; // only merged mesh supported now
+
+    memset(&ctx->dmaBufMesh, 0, sizeof(DmaBufferInfo));
+    size_t bpp_mesh_merged = 8 * sizeof(float) * 2;
+    alloc_drm_buf(&ctx->dmaBufMesh, ctx->mesh.u32Width, ctx->mesh.u32Height, bpp_mesh_merged);
+    ctx->mesh.fd[0]      = ctx->dmaBufMesh.fd;
+    ctx->mesh.virAddr[0] = ctx->dmaBufMesh.ptr;
+    size_t meshSize = ctx->mesh.u32Width * ctx->mesh.u32Height * sizeof(float) * 2;
+    char meshxy_path[] = "/usr/lib/rkalg_idc_gpu_meshxy_step32x16.bin";
+
+	ret |= readBinaryFile(meshxy_path, ctx->mesh.virAddr[0], meshSize);
+    if (ret != 0) {
+        printf("read mesh data failed.\n");
+        return ;
+    }
+}
+
+//static void  rkalg_idc_gpu_correction(void * data, TEST_VI_CTX_S *ctx, int size)
+static void  rkalg_idc_gpu_correction(TEST_VI_CTX_S *ctx)
+{
+    /* Step 2-4. Config Op Attr. Skip this step if mode is RKALG_IDC_LUT_DEFAULT_MODE */
+    RKALG_LUT_OP_ATTR_S stOpAttr;
+    memset(&stOpAttr, 0, sizeof(RKALG_LUT_OP_ATTR_S));
+
+    /* Step 2-5. Call doLut API */
+    RKALG_LUT_TASK_S stTask;
+    stTask.pSrcImage = &ctx->srcImage;
+    stTask.pDstImage = &ctx->dstImage;
+    stTask.pMesh     = &ctx->mesh;
+    stTask.pOpAttr   = &stOpAttr; // only take effect when mode is RKALG_IDC_LUT_MANUAL_MODE.
+    RKALG_IDC_LUT_DoLut(&ctx->stLutCtx, &stTask);
+}
+
+void rkalg_idc_deinit(TEST_VI_CTX_S *ctx)
+{
+    /* Step 3. Call deInit API */
+    RKALG_IDC_LUT_Deinit(&ctx->stLutCtx);
+    if (ctx->dmaBufMesh.ptr != nullptr) {
+        drm_munmap(ctx->dmaBufMesh.ptr, ctx->dmaBufMesh.size);
+        ctx->dmaBufMesh.ptr = nullptr;
+    }
+    close(ctx->dmaBufMesh.fd);
+    if (ctx->dmaBufSrc.ptr != nullptr) {
+		drm_munmap(ctx->dmaBufSrc.ptr, ctx->dmaBufSrc.size);
+		ctx->dmaBufSrc.ptr = nullptr;
+	}
+	close(ctx->dmaBufSrc.fd);
+	if (ctx->dmaBufDst.ptr != nullptr) {
+		drm_munmap(ctx->dmaBufDst.ptr, ctx->dmaBufDst.size);
+		ctx->dmaBufDst.ptr = nullptr;
+	}
+	close(ctx->dmaBufDst.fd);
+}
+
+static RK_U32 unit_test_get_size(TEST_VI_CTX_S *ctx) {
+    RK_S32 s32Ret = RK_SUCCESS;
+    PIC_BUF_ATTR_S stPicBufAttr;
+    MB_PIC_CAL_S   stMbPicCalResult;
+
+    if (ctx->u32SrcVirWidth == 0) {
+        ctx->u32SrcVirWidth = ctx->width;
+    }
+    if (ctx->u32SrcVirHeight == 0) {
+        ctx->u32SrcVirHeight = ctx->height;
+    }
+
+    stPicBufAttr.u32Width = ctx->u32SrcVirWidth;
+    stPicBufAttr.u32Height = ctx->u32SrcVirHeight;
+    stPicBufAttr.enPixelFormat = (PIXEL_FORMAT_E)ctx->stChnAttr.enPixelFormat;
+    stPicBufAttr.enCompMode = (COMPRESS_MODE_E)ctx->enCompressMode;
+    s32Ret = RK_MPI_CAL_COMM_GetPicBufferSize(&stPicBufAttr, &stMbPicCalResult);
+    if (s32Ret != RK_SUCCESS) {
+        return s32Ret;
+    }
+
+    return stMbPicCalResult.u32MBSize;
+}
+
+static void VencPoolCreate(TEST_VI_CTX_S *ctx)
+{
+	RK_S32 s32Ret;
+    MB_POOL_CONFIG_S stMbPoolCfg;
+    memset(&stMbPoolCfg, 0, sizeof(MB_POOL_CONFIG_S));
+
+    ctx->u32SrcSize = unit_test_get_size(ctx);
+
+	stMbPoolCfg.u64MBSize = ctx->u32SrcSize;
+    stMbPoolCfg.u32MBCnt = 4;
+    stMbPoolCfg.enAllocType = MB_ALLOC_TYPE_DMA;
+    ctx->vencPool = RK_MPI_MB_CreatePool(&stMbPoolCfg);
+}
+
 static void * ViChnGetFrame(void *arg) {
 #if 1
-    int s32Ret;
+    int s32Ret, i;
     int loopCnt = 0;
     RK_S32 waitTime = -1;
     VIDEO_FRAME_INFO_S stViFrame;
     TEST_VI_CTX_S *ctx = (TEST_VI_CTX_S*)arg;
+	RK_S32 u32DstCount = ((ctx->enMode == TEST_VI_MODE_BIND_VENC_MULTI) ? 2 : 1);
+
+	VencPoolCreate(ctx);
+	if (ctx->vencPool == MB_INVALID_POOLID)
+	{
+		printf("===== venc_ctx vencPool create failed!!=====\n");
+        return  RK_NULL;
+	}
+
+	rkalg_idc_init(ctx);
 
     while (loopCnt < ctx->loopCountSet) {
         // get the frame
         s32Ret = RK_MPI_VI_GetChnFrame(ctx->pipeId, ctx->channelId, &stViFrame, waitTime);
+		ctx->stVencFrame.stVFrame.pMbBlk = RK_MPI_MB_GetMB(ctx->vencPool, ctx->u32SrcSize, RK_TRUE);
         if (s32Ret == RK_SUCCESS) {
-            RK_U64 nowUs = TEST_COMM_GetNowUs();
             void * data = RK_MPI_MB_Handle2VirAddr(stViFrame.stVFrame.pMbBlk);
+            ctx->srcImage.fd[0] = RK_MPI_MB_Handle2Fd(stViFrame.stVFrame.pMbBlk);
             RK_LOGD("RK_MPI_VI_GetChnFrame ok:data %p >>> loop:%d <<< \tseq:%d pts:%lld ms len=%d", data, loopCnt,
                      stViFrame.stVFrame.u32TimeRef, stViFrame.stVFrame.u64PTS / 1000,
                      RK_MPI_MB_GetLength(stViFrame.stVFrame.pMbBlk));
+
+            ctx->dstImage.fd[0] = RK_MPI_MB_Handle2Fd(ctx->stVencFrame.stVFrame.pMbBlk);
+			rkalg_idc_gpu_correction(ctx);
+
+			RK_MPI_SYS_MmzFlushCache(ctx->stVencFrame.stVFrame.pMbBlk, RK_FALSE);
+
+			for (i = 0; i < u32DstCount; i++) {
+				s32Ret = RK_MPI_VENC_SendFrame(ctx->stVencCfg[i].s32ChnId, &ctx->stVencFrame, -1);
+				if (s32Ret != RK_SUCCESS) {
+					RK_LOGE("RK_MPI_VENC_SendFrame chnel:%d err:0x%x!",i, s32Ret);
+				}
+			}
 
 			//fwrite(data, 1, RK_MPI_MB_GetLength(stViFrame.stVFrame.pMbBlk), ctx->fpViChn);
             //fflush(ctx->fpViChn);
@@ -681,13 +893,16 @@ static void * ViChnGetFrame(void *arg) {
             } else {
                 RK_LOGD("RK_MPI_VI_ReleaseChnFrame OK pid = %lu", pthread_self());
             }
+			RK_MPI_MB_ReleaseMB(ctx->stVencFrame.stVFrame.pMbBlk);
         } else {
             RK_LOGE("RK_MPI_VI_GetChnFrame timeout %x", s32Ret);
         }
 		loopCnt++;
     }
 
+	rkalg_idc_deinit(ctx);
 	fclose(ctx->fpViChn);
+    RK_MPI_MB_DestroyPool(ctx->vencPool);
     return RK_NULL;
 #else
 	int s32Ret = -1;
@@ -743,7 +958,7 @@ static RK_S32 test_vi_init(TEST_VI_CTX_S *ctx) {
             goto __FAILED;
         }
         // 1-3.bind dev/pipe
-        ctx->stBindPipe.u32Num = 1;
+        /*ctx->stBindPipe.u32Num = 1;
         ctx->stBindPipe.PipeId[0] = ctx->pipeId;
         if (ctx->bUseExt)
             ctx->stBindPipe.bUserStartPipe[0] = RK_TRUE;
@@ -751,7 +966,7 @@ static RK_S32 test_vi_init(TEST_VI_CTX_S *ctx) {
         if (s32Ret != RK_SUCCESS) {
             RK_LOGE("RK_MPI_VI_SetDevBindPipe %x", s32Ret);
             goto __FAILED;
-        }
+        }*/
     } else {
         RK_LOGE("RK_MPI_VI_EnableDev already");
     }
@@ -948,7 +1163,6 @@ static void *ViGetFrameThread(void *arg) {
 
 static void VencCropFrame(TEST_VI_CTX_S * ctx)
 {
-	static unsigned int index = 1;
 
 	//TEST_VI_CTX_S *ctx = reinterpret_cast<TEST_VI_CTX_S *>(vctx);
 	VENC_CHN_PARAM_S        stParam;
@@ -963,16 +1177,12 @@ static void VencCropFrame(TEST_VI_CTX_S * ctx)
 	RK_MPI_VENC_GetChnParam(ctx->stVencCfg[1].s32ChnId, &stParam);
 
 	stParam.stCropCfg.enCropType = VENC_CROP_ONLY;
-    //stParam.stCropCfg.stCropRect.s32X = 960+2*index;
-    //stParam.stCropCfg.stCropRect.s32Y = 540+2*index;
     stParam.stCropCfg.stCropRect.s32X = calX;
     stParam.stCropCfg.stCropRect.s32Y = calY;
 	stParam.stCropCfg.stCropRect.u32Width = 1920;
     stParam.stCropCfg.stCropRect.u32Height = 1080;
 
 	RK_MPI_VENC_SetChnParam(ctx->stVencCfg[1].s32ChnId, &stParam);
-
-	index++;
 
 	if ((calX < 1920) && (calY == 0))
 		calX += 2;
@@ -984,7 +1194,7 @@ static void VencCropFrame(TEST_VI_CTX_S * ctx)
 		calY -= 1;
 }
 
-static RK_S32 test_vi_bind_venc_loop(TEST_VI_CTX_S *ctx) {
+static RK_S32 test_vi_to_venc_loop(TEST_VI_CTX_S *ctx) {
 #ifdef HAVE_API_MPI_VENC
     MPP_CHN_S stSrcChn, stDestChn[TEST_VENC_MAX];
     RK_S32 loopCount = 0;
@@ -1008,6 +1218,7 @@ static RK_S32 test_vi_bind_venc_loop(TEST_VI_CTX_S *ctx) {
             RK_LOGE("create %d ch venc failed", ctx->stVencCfg[i].s32ChnId);
             return s32Ret;
         }
+		/*
          // bind vi to venc
         stSrcChn.enModId    = RK_ID_VI;
         stSrcChn.s32DevId   = ctx->devId;
@@ -1021,16 +1232,13 @@ static RK_S32 test_vi_bind_venc_loop(TEST_VI_CTX_S *ctx) {
         if (s32Ret != RK_SUCCESS) {
             RK_LOGE("venc:%d bind vi failed:%#X", ctx->stVencCfg[i].s32ChnId, s32Ret);
             goto __FAILED;
-        }
+        }*/
         ctx->stFrame[i].pstPack = reinterpret_cast<VENC_PACK_S *>(malloc(sizeof(VENC_PACK_S)));
 #if TEST_WITH_FD
         ctx->stVencCfg[i].selectFd = RK_MPI_VENC_GetFd(ctx->stVencCfg[i].s32ChnId);
         RK_LOGE("venc chn:%d, ctx->selectFd:%d ", ctx->stVencCfg[i].s32ChnId, ctx->stVencCfg[i].selectFd);
 #endif
     }
-
-	//pthread_t venc_crop_thread;
-    //pthread_create(&venc_crop_thread, RK_NULL, VencCropFrame, (void *)ctx);
 
 	pthread_t vi_getframe_thread;
     pthread_create(&vi_getframe_thread, RK_NULL, ViChnGetFrame, (void *)ctx);
@@ -1062,9 +1270,6 @@ static RK_S32 test_vi_bind_venc_loop(TEST_VI_CTX_S *ctx) {
                 RK_LOGE("RK_MPI_VENC_GetFrame fail %x", s32Ret);
             }
         }
-
-		//ViChnGetFrame(ctx);
-
 		loopCount++;
     }
 
@@ -1073,12 +1278,12 @@ __FAILED:
         RK_MPI_VI_DetachMbPool(ctx->pipeId, ctx->channelId);
         RK_MPI_MB_DestroyPool(ctx->attachPool);
     }
-    for (i = 0; i < u32DstCount; i++) {
+    /*for (i = 0; i < u32DstCount; i++) {
         s32Ret = RK_MPI_SYS_UnBind(&stSrcChn, &stDestChn[i]);
         if (s32Ret != RK_SUCCESS) {
             RK_LOGE("RK_MPI_SYS_UnBind fail %x", s32Ret);
         }
-    }
+    }*/
     // 5. disable one chn
     s32Ret = RK_MPI_VI_DisableChn(ctx->pipeId, ctx->channelId);
     RK_LOGE("RK_MPI_VI_DisableChn %x", s32Ret);
@@ -1204,13 +1409,21 @@ int main(int argc, const char **argv) {
 	ctx->devId = 0;
 	ctx->pipeId = ctx->devId;
 	ctx->enMode = TEST_VI_MODE_BIND_VENC_MULTI;
-	ctx->loopCountSet = 10000;
+	ctx->loopCountSet = 18000;
 	ctx->u32DstCodec = RK_VIDEO_ID_HEVC;
 	ctx->stDebugFile.bCfg = RK_TRUE;
-	ctx->stChnAttr.u32Depth = 1;
-	ctx->stChnAttr.stIspOpt.u32BufCount = 6;
-	ctx->stChnAttr.stFrameRate.s32SrcFrameRate = 60;
-	ctx->stChnAttr.stFrameRate.s32DstFrameRate = 60;
+	ctx->stChnAttr.u32Depth = 2;
+	ctx->stChnAttr.stIspOpt.u32BufCount = 8;
+	ctx->stChnAttr.stFrameRate.s32SrcFrameRate = -1;
+	ctx->stChnAttr.stFrameRate.s32DstFrameRate = -1;
+
+	//for venc
+    ctx->u32SrcVirWidth = 0;
+    ctx->u32SrcVirHeight = 0;
+	ctx->stVencFrame.stVFrame.u32Width = ctx->width;
+	ctx->stVencFrame.stVFrame.u32Height = ctx->height;
+    ctx->stVencFrame.stVFrame.u32VirWidth = ctx->width;
+    ctx->stVencFrame.stVFrame.u32VirHeight = ctx->height;
 
 	RK_LOGE("test running enter!");
 
@@ -1416,7 +1629,7 @@ int main(int argc, const char **argv) {
         goto __FAILED;
     }
 
-    s32Ret = test_vi_bind_venc_loop(ctx);
+    s32Ret = test_vi_to_venc_loop(ctx);
 
     if (!s32TestFinishQuit) {
         while(bBlock) {

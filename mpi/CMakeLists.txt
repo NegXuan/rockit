@@ -13,6 +13,7 @@ if(ARCH64)
         ${CMAKE_CURRENT_LIST_DIR}/sdk/lib/lib64/libRkSwCac.so
         ${CMAKE_CURRENT_LIST_DIR}/sdk/lib/lib64/libturbojpeg.so
         ${CMAKE_CURRENT_LIST_DIR}/sdk/lib/lib64/libjpeg.so 
+        ${CMAKE_CURRENT_LIST_DIR}/sdk/lib/lib64/librkalg_idc.so
     )
     set(ROCKIT_DUMPSYS_FILE ${CMAKE_CURRENT_LIST_DIR}/example/bin/bin64/dumpsys)
 else()
