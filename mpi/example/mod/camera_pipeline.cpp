@@ -1391,9 +1391,9 @@ int main(int argc, const char **argv) {
     ctx->bGetStream = RK_TRUE;
     ctx->bSecondThr = RK_FALSE;
     ctx->modTestCnt = 1;
-    ctx->u32BitRateKb = 10 * 1024;
-    ctx->u32BitRateKbMin = 10 * 1024;
-    ctx->u32BitRateKbMax = 10 * 1024;
+    ctx->u32BitRateKb = 20 * 1024;
+    ctx->u32BitRateKbMin = 20 * 1024;
+    ctx->u32BitRateKbMax = 20 * 1024;
     ctx->u32GopSize = 60;
     ctx->mosaicBlkSize = MOSAIC_BLK_SIZE_64;
     ctx->bEnOverlay = RK_FALSE;
